@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,6 +33,15 @@ func TestParseEvent(t *testing.T) {
 }
 
 func testStore(t *testing.T) store {
+	t.Helper()
+	s := testDB(t)
+	if err := migrate(t.Context(), s.db); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func testDB(t *testing.T) store {
 	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
@@ -64,14 +74,22 @@ func testStore(t *testing.T) store {
 		t.Fatal(err)
 	}
 	t.Cleanup(db.Close)
-	sql, err := os.ReadFile("schema.sql")
+	return store{db: db, subscribers: []string{defaultSubscriber}}
+}
+
+func testDelivery(t *testing.T, s store, id, subscriber string) delivery {
+	t.Helper()
+	deliveries, err := s.deliveries(t.Context(), id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(ctx, string(sql)); err != nil {
-		t.Fatal(err)
+	for _, d := range deliveries {
+		if d.Subscriber == subscriber {
+			return d
+		}
 	}
-	return store{db: db}
+	t.Fatalf("delivery %s/%s not found: %+v", id, subscriber, deliveries)
+	return delivery{}
 }
 
 func TestTimeoutThenRetryProcessesOnce(t *testing.T) {
@@ -92,19 +110,19 @@ func TestTimeoutThenRetryProcessesOnce(t *testing.T) {
 	submit(`{"id":"evt-1","type":"order.paid","data":{"order_id":42}}`, 202)
 	submit(`{"id":"evt-1","type":"order.paid","data":{"order_id":99}}`, 409)
 
-	receiver := httptest.NewServer(demo(s, "test-secret", 3*time.Second))
+	receiver := httptest.NewServer(demo(s, defaultSubscriber, "test-secret", 3*time.Second, false))
 	defer receiver.Close()
 	w := worker{
 		store: s, client: &http.Client{Timeout: time.Second},
-		target: receiver.URL + "/webhook", secret: "test-secret",
+		subscribers: map[string]subscriber{defaultSubscriber: {URL: receiver.URL + "/webhook", Secret: "test-secret"}},
 	}
 	if worked, err := w.step(ctx); !worked || err != nil {
 		t.Fatalf("first step worked = %v, error = %v", worked, err)
 	}
-	d, err := s.status(ctx, "evt-1")
-	if err != nil || d.Status != "pending" || d.Attempts != 1 ||
+	d := testDelivery(t, s, "evt-1", defaultSubscriber)
+	if d.Status != "pending" || d.Attempts != 1 ||
 		d.LastError == nil || *d.LastError != "receiver request timed out" {
-		t.Fatalf("status after timeout: %+v, error = %v", d, err)
+		t.Fatalf("status after timeout: %+v", d)
 	}
 	if worked, err := w.step(ctx); worked || err != nil {
 		t.Fatalf("step before backoff elapsed worked = %v, error = %v", worked, err)
@@ -114,17 +132,22 @@ func TestTimeoutThenRetryProcessesOnce(t *testing.T) {
 		t.Fatalf("retry worked = %v, error = %v", worked, err)
 	}
 	submit(`{"id":"evt-1","type":"order.paid","data":{"order_id":42}}`, 202)
-	d, err = s.status(ctx, "evt-1")
-	if err != nil || d.Status != "delivered" || d.Attempts != 2 || d.LastError != nil {
-		t.Fatalf("status after retry: %+v, error = %v", d, err)
+	d = testDelivery(t, s, "evt-1", defaultSubscriber)
+	if d.Status != "delivered" || d.Attempts != 2 || d.LastError != nil {
+		t.Fatalf("status after retry: %+v", d)
 	}
 	var effects, requests int
-	err = s.db.QueryRow(ctx, `
+	err := s.db.QueryRow(ctx, `
 		SELECT count(*), coalesce(sum(requests), 0)
 		FROM demo_receipts WHERE event_id = 'evt-1'`,
 	).Scan(&effects, &requests)
 	if err != nil || effects != 1 || requests != 2 {
 		t.Fatalf("effects = %d, requests = %d, error = %v", effects, requests, err)
+	}
+	history, err := s.history(ctx, "evt-1", defaultSubscriber)
+	if err != nil || len(history) != 2 || history[0].Outcome != "retry" ||
+		history[0].HTTPStatus != nil || history[1].Outcome != "delivered" {
+		t.Fatalf("unexpected attempt history: %+v, error = %v", history, err)
 	}
 }
 
@@ -135,36 +158,161 @@ func TestExpiredLeaseAndStaleWorker(t *testing.T) {
 	if err := s.enqueue(ctx, e); err != nil {
 		t.Fatal(err)
 	}
+	var stale job
 	for i := 1; i <= maxAttempts; i++ {
-		claimed, attempt, err := s.claim(ctx)
-		if err != nil || claimed.ID != e.ID || attempt != i {
-			t.Fatalf("claim %d: event = %q, attempt = %d, error = %v", i, claimed.ID, attempt, err)
+		claimed, err := s.claim(ctx)
+		if err != nil || claimed.ID != e.ID || claimed.Attempt != i {
+			t.Fatalf("claim %d: event = %q, attempt = %d, error = %v", i, claimed.ID, claimed.Attempt, err)
 		}
-		if _, _, err := s.claim(ctx); !noRows(err) {
+		if _, err := s.claim(ctx); !noRows(err) {
 			t.Fatalf("claim during live lease: %v", err)
 		}
 		if i > 1 {
-			if err := s.finish(ctx, e.ID, i-1, "delivered", 0, ""); err != nil {
+			if err := s.finish(ctx, stale, "delivered", 0, 204, ""); err != nil {
 				t.Fatal(err)
 			}
-			d, err := s.status(ctx, e.ID)
-			if err != nil || d.Status != "sending" {
-				t.Fatalf("stale worker changed state: %+v, error = %v", d, err)
+			d := testDelivery(t, s, e.ID, defaultSubscriber)
+			if d.Status != "sending" {
+				t.Fatalf("stale worker changed state: %+v", d)
 			}
 		}
 		if _, err := s.db.Exec(ctx, "UPDATE deliveries SET ready_at = now()"); err != nil {
 			t.Fatal(err)
 		}
+		stale = claimed
 	}
-	if _, _, err := s.claim(ctx); !noRows(err) {
+	if _, err := s.claim(ctx); !noRows(err) {
 		t.Fatalf("claim after exhaustion: %v", err)
 	}
 	if err := s.expire(ctx); err != nil {
 		t.Fatal(err)
 	}
-	d, err := s.status(ctx, e.ID)
-	if err != nil || d.Status != "failed" || d.Attempts != maxAttempts {
-		t.Fatalf("final state: %+v, error = %v", d, err)
+	d := testDelivery(t, s, e.ID, defaultSubscriber)
+	if d.Status != "failed" || d.Attempts != maxAttempts {
+		t.Fatalf("final state: %+v", d)
+	}
+	history, err := s.history(ctx, e.ID, defaultSubscriber)
+	if err != nil || len(history) != maxAttempts {
+		t.Fatalf("history: %+v, error = %v", history, err)
+	}
+	for _, attempt := range history {
+		if attempt.Outcome != "lease_expired" || attempt.FinishedAt == nil {
+			t.Fatalf("unclosed lease: %+v", attempt)
+		}
+	}
+}
+
+func TestFanoutAndReplayAfterRetryExhaustion(t *testing.T) {
+	s := testStore(t)
+	s.subscribers = []string{"audit", "default"}
+	ctx := t.Context()
+	healthy := httptest.NewServer(demo(s, defaultSubscriber, "first-key", 0, false))
+	defer healthy.Close()
+	audit := demo(s, "audit", "second-key", 0, false)
+	var auditRequests atomic.Int32
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := httptest.NewRecorder()
+		audit.ServeHTTP(rec, r)
+		code := rec.Code
+		if code == 204 && auditRequests.Add(1) <= maxAttempts {
+			code = 503 // The side effect has already committed.
+		}
+		w.WriteHeader(code)
+	}))
+	defer failing.Close()
+	w := worker{store: s, client: healthy.Client(), subscribers: map[string]subscriber{
+		defaultSubscriber: {URL: healthy.URL + "/webhook", Secret: "first-key"},
+		"audit":           {URL: failing.URL + "/webhook", Secret: "second-key"},
+	}}
+	e := event{ID: "evt-fanout", Type: "order.paid", Data: []byte(`{}`)}
+	if err := s.enqueue(ctx, e); err != nil {
+		t.Fatal(err)
+	}
+	// Changing the configuration cannot change who was enrolled for an accepted event.
+	s.subscribers = []string{"extra"}
+	if err := s.enqueue(ctx, e); err != nil {
+		t.Fatal(err)
+	}
+	for range maxAttempts + 1 {
+		if worked, err := w.step(ctx); !worked || err != nil {
+			t.Fatalf("step worked = %v, error = %v", worked, err)
+		}
+		if _, err := s.db.Exec(ctx, "UPDATE deliveries SET ready_at = now() WHERE status = 'pending'"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if d := testDelivery(t, s, e.ID, defaultSubscriber); d.Status != "delivered" || d.Attempts != 1 {
+		t.Fatalf("healthy subscriber: %+v", d)
+	}
+	if d := testDelivery(t, s, e.ID, "audit"); d.Status != "failed" || d.Attempts != maxAttempts {
+		t.Fatalf("failed subscriber: %+v", d)
+	}
+
+	handler := api(s, "token")
+	replayPath := "/events/evt-fanout/deliveries/audit/replay"
+	results := make(chan int, 2)
+	for range 2 {
+		go func() {
+			req := httptest.NewRequest(http.MethodPost, replayPath, strings.NewReader(`{"round":1}`))
+			req.Header.Set("Authorization", "Bearer token")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			results <- rec.Code
+		}()
+	}
+	first, second := <-results, <-results
+	if min(first, second) != 202 || max(first, second) != 409 {
+		t.Fatalf("concurrent replays = %d, %d", first, second)
+	}
+	if worked, err := w.step(ctx); !worked || err != nil {
+		t.Fatalf("replay worked = %v, error = %v", worked, err)
+	}
+	if d := testDelivery(t, s, e.ID, "audit"); d.Status != "delivered" || d.Round != 2 || d.Attempts != 1 {
+		t.Fatalf("replayed subscriber: %+v", d)
+	}
+	history, err := s.history(ctx, e.ID, "audit")
+	if err != nil || len(history) != maxAttempts+1 ||
+		history[maxAttempts-1].Outcome != "failed" || history[maxAttempts-1].HTTPStatus == nil ||
+		*history[maxAttempts-1].HTTPStatus != 503 || history[maxAttempts].Outcome != "delivered" {
+		t.Fatalf("history: %+v, error = %v", history, err)
+	}
+	var effects, requests int
+	err = s.db.QueryRow(ctx, `
+		SELECT count(*), coalesce(sum(requests), 0) FROM demo_receipts
+		WHERE event_id = $1 AND subscriber = 'audit'`, e.ID).Scan(&effects, &requests)
+	if err != nil || effects != 1 || requests != maxAttempts+1 {
+		t.Fatalf("effects = %d, requests = %d, error = %v", effects, requests, err)
+	}
+}
+
+func TestMigratesExistingDatabase(t *testing.T) {
+	s := testDB(t)
+	ctx := t.Context()
+	if _, err := s.db.Exec(ctx, initialSchema); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(ctx, `
+		INSERT INTO events VALUES ('old', 'example', '{}'), ('leased', 'example', '{}');
+		INSERT INTO deliveries (event_id, status, attempts)
+		VALUES ('old', 'delivered', 2), ('leased', 'sending', 1);
+		INSERT INTO demo_receipts VALUES ('old', 2)`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := migrate(ctx, s.db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if d := testDelivery(t, s, "old", defaultSubscriber); d.Round != 1 || d.Attempts != 2 || d.Status != "delivered" {
+		t.Fatalf("old delivery: %+v", d)
+	}
+	j, err := s.claim(ctx)
+	if err != nil || j.ID != "leased" || j.Attempt != 2 {
+		t.Fatalf("recovered old delivery: %+v, error = %v", j, err)
+	}
+	history, err := s.history(ctx, "leased", defaultSubscriber)
+	if err != nil || len(history) != 2 || history[0].Outcome != "lease_expired" {
+		t.Fatalf("migrated lease history: %+v, error = %v", history, err)
 	}
 }
 

@@ -84,14 +84,70 @@ func api(s store, token string) http.Handler {
 		writeJSON(w, http.StatusAccepted, map[string]string{"id": e.ID, "status_url": location})
 	})
 	mux.HandleFunc("GET /events/{id}", func(w http.ResponseWriter, r *http.Request) {
-		d, err := s.status(r.Context(), r.PathValue("id"))
+		id := r.PathValue("id")
+		deliveries, err := s.deliveries(r.Context(), id)
+		if err != nil {
+			internalError(w, err)
+			return
+		}
+		if len(deliveries) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		state := struct {
+			ID         string     `json:"id"`
+			Status     string     `json:"status"`
+			Attempts   int        `json:"attempts"`
+			LastError  *string    `json:"last_error,omitempty"`
+			Deliveries []delivery `json:"deliveries"`
+		}{ID: id, Status: "delivered", Deliveries: deliveries}
+		for _, d := range deliveries {
+			state.Attempts += d.Attempts
+			switch {
+			case d.Status == "sending":
+				state.Status = "sending"
+			case d.Status == "pending" && state.Status != "sending":
+				state.Status = "pending"
+			case d.Status == "failed" && state.Status == "delivered":
+				state.Status = "failed"
+			}
+		}
+		if len(deliveries) == 1 {
+			state.LastError = deliveries[0].LastError
+		}
+		writeJSON(w, http.StatusOK, state)
+	})
+	mux.HandleFunc("GET /events/{id}/deliveries/{subscriber}/attempts", func(w http.ResponseWriter, r *http.Request) {
+		history, err := s.history(r.Context(), r.PathValue("id"), r.PathValue("subscriber"))
 		switch {
 		case noRows(err):
 			http.NotFound(w, r)
 		case err != nil:
 			internalError(w, err)
 		default:
-			writeJSON(w, http.StatusOK, d)
+			writeJSON(w, http.StatusOK, history)
+		}
+	})
+	mux.HandleFunc("POST /events/{id}/deliveries/{subscriber}/replay", func(w http.ResponseWriter, r *http.Request) {
+		var input struct {
+			Round int32 `json:"round"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&input); err != nil || input.Round < 1 || decoder.Decode(new(json.RawMessage)) != io.EOF {
+			http.Error(w, "provide the current failed round", http.StatusBadRequest)
+			return
+		}
+		d, err := s.replay(r.Context(), r.PathValue("id"), r.PathValue("subscriber"), int(input.Round))
+		switch {
+		case noRows(err):
+			http.NotFound(w, r)
+		case errors.Is(err, errReplayConflict):
+			http.Error(w, err.Error(), http.StatusConflict)
+		case err != nil:
+			internalError(w, err)
+		default:
+			writeJSON(w, http.StatusAccepted, d)
 		}
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -110,7 +166,7 @@ func signature(secret string, body []byte) string {
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
 }
 
-func demo(s store, secret string, firstResponseDelay time.Duration) http.Handler {
+func demo(s store, subscriber, secret string, firstResponseDelay time.Duration, rejectFirst bool) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /webhook", func(w http.ResponseWriter, r *http.Request) {
 		// JSON escaping can expand the stored data to as much as six bytes per byte.
@@ -132,14 +188,18 @@ func demo(s store, secret string, firstResponseDelay time.Duration) http.Handler
 		// Creating one receipt is the demo's business effect. Retries only increment requests.
 		var requests int
 		err = s.db.QueryRow(r.Context(), `
-			INSERT INTO demo_receipts (event_id, requests) VALUES ($1, 1)
-			ON CONFLICT (event_id) DO UPDATE SET requests = demo_receipts.requests + 1
-			RETURNING requests`, e.ID).Scan(&requests)
+			INSERT INTO demo_receipts (event_id, subscriber, requests) VALUES ($1, $2, 1)
+			ON CONFLICT (event_id, subscriber) DO UPDATE SET requests = demo_receipts.requests + 1
+			RETURNING requests`, e.ID, subscriber).Scan(&requests)
 		if err != nil {
 			internalError(w, err)
 			return
 		}
 		if requests == 1 {
+			if rejectFirst {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				return
+			}
 			select {
 			case <-time.After(firstResponseDelay):
 			case <-r.Context().Done():
@@ -151,7 +211,7 @@ func demo(s store, secret string, firstResponseDelay time.Duration) http.Handler
 	mux.HandleFunc("GET /receipts/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var requests int
 		err := s.db.QueryRow(r.Context(), `
-			SELECT requests FROM demo_receipts WHERE event_id = $1`, r.PathValue("id"),
+			SELECT requests FROM demo_receipts WHERE event_id = $1 AND subscriber = $2`, r.PathValue("id"), subscriber,
 		).Scan(&requests)
 		switch {
 		case noRows(err):

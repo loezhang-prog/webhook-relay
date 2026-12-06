@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"syscall"
@@ -27,8 +26,8 @@ func run() error {
 	}
 	dbURL := os.Getenv("DATABASE_URL")
 	secret := os.Getenv("WEBHOOK_SECRET")
-	if dbURL == "" || secret == "" {
-		return errors.New("DATABASE_URL and WEBHOOK_SECRET are required")
+	if dbURL == "" {
+		return errors.New("DATABASE_URL is required")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -38,11 +37,11 @@ func run() error {
 		return errors.New("invalid DATABASE_URL")
 	}
 	defer db.Close()
-	checkCtx, cancelCheck := context.WithTimeout(ctx, 5*time.Second)
-	err = db.Ping(checkCtx)
+	checkCtx, cancelCheck := context.WithTimeout(ctx, 30*time.Second)
+	err = migrate(checkCtx, db)
 	cancelCheck()
 	if err != nil {
-		return fmt.Errorf("connect to PostgreSQL: %w", err)
+		return fmt.Errorf("initialize PostgreSQL schema: %w", err)
 	}
 	s := store{db: db}
 
@@ -54,16 +53,19 @@ func run() error {
 		Addr: addr, ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second,
 	}
-	var workerDone chan struct{}
+	var workerDone <-chan struct{}
 	if os.Args[1] == "serve" {
 		token := os.Getenv("API_TOKEN")
 		if token == "" {
 			return errors.New("API_TOKEN is required")
 		}
-		target, err := url.Parse(os.Getenv("WEBHOOK_URL"))
-		if err != nil || target.Hostname() == "" || target.User != nil ||
-			(target.Scheme != "http" && target.Scheme != "https") {
-			return errors.New("WEBHOOK_URL must be an HTTP(S) URL without user credentials")
+		subscribers, err := readSubscribers(os.Getenv("WEBHOOK_SUBSCRIBERS"), os.Getenv("WEBHOOK_URL"), secret)
+		if err != nil {
+			return err
+		}
+		count, err := workerCount()
+		if err != nil {
+			return err
 		}
 		client := &http.Client{
 			Timeout: 2 * time.Second,
@@ -71,15 +73,19 @@ func run() error {
 				return http.ErrUseLastResponse
 			},
 		}
+		s.subscribers = subscriberIDs(subscribers)
 		server.Handler = api(s, token)
-		w := worker{store: s, client: client, target: target.String(), secret: secret}
-		workerDone = make(chan struct{})
-		go func() {
-			defer close(workerDone)
-			w.run(ctx)
-		}()
+		w := worker{store: s, client: client, subscribers: subscribers}
+		workerDone = w.start(ctx, count)
 	} else {
-		server.Handler = demo(s, secret, 3*time.Second)
+		id := os.Getenv("DEMO_SUBSCRIBER")
+		if id == "" {
+			id = defaultSubscriber
+		}
+		if secret == "" || !eventID.MatchString(id) {
+			return errors.New("demo requires WEBHOOK_SECRET and a valid DEMO_SUBSCRIBER")
+		}
+		server.Handler = demo(s, id, secret, 3*time.Second, os.Getenv("DEMO_REJECT_FIRST") == "1")
 	}
 
 	serverErr := make(chan error, 1)

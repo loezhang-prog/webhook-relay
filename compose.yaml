@@ -7,7 +7,6 @@ services:
       POSTGRES_DB: webhook
     volumes:
       - db-data:/var/lib/postgresql/data
-      - ./schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "webhook", "-d", "webhook"]
       interval: 1s
@@ -19,8 +18,9 @@ services:
     environment:
       DATABASE_URL: postgres://webhook:local-dev-db@db:5432/webhook?sslmode=disable
       API_TOKEN: local-dev-token
-      WEBHOOK_SECRET: local-dev-signing-key
-      WEBHOOK_URL: http://receiver:8080/webhook
+      WEBHOOK_SUBSCRIBERS: >-
+        {"default":{"url":"http://receiver:8080/webhook","secret":"local-dev-signing-key"},"audit":{"url":"http://audit:8080/webhook","secret":"local-dev-audit-key"}}
+      WORKER_COUNT: "4"
       LISTEN_ADDR: 0.0.0.0:8080
     ports:
       - "127.0.0.1:8080:8080"
@@ -28,6 +28,8 @@ services:
       db:
         condition: service_healthy
       receiver:
+        condition: service_started
+      audit:
         condition: service_started
   receiver:
     build: .
@@ -38,6 +40,20 @@ services:
       LISTEN_ADDR: 0.0.0.0:8080
     ports:
       - "127.0.0.1:8081:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+  audit:
+    build: .
+    command: ["demo"]
+    environment:
+      DATABASE_URL: postgres://webhook:local-dev-db@db:5432/webhook?sslmode=disable
+      WEBHOOK_SECRET: local-dev-audit-key
+      DEMO_SUBSCRIBER: audit
+      DEMO_REJECT_FIRST: "1"
+      LISTEN_ADDR: 0.0.0.0:8080
+    ports:
+      - "127.0.0.1:8082:8080"
     depends_on:
       db:
         condition: service_healthy
